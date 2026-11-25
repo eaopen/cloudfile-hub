@@ -342,12 +342,16 @@ def get_no_duplicate_obj_name(obj_name, exist_obj_names):
         return True
 
     def make_new_name(obj_name, i):
+        # 修改原因（2026-11-25）：复制/移动同名时的副本名从 "xxx (1).ext"
+        # 改为 "xxx（副本1）.ext"，与上传（Go fileserver genUniqueName）、
+        # C 层 generate_unique_filename、EAP 的副本口径保持一致。
+        # os.path.splitext 对 .gitignore 返回 ('.gitignore', '')，走 else 分支，
+        # 得到 ".gitignore（副本1）" 而不是 "（副本1）.gitignore"。
         base, ext = os.path.splitext(obj_name)
         if ext:
-            new_base = "%s (%d)" % (base, i)
-            return new_base + ext
+            return "%s（副本%d）%s" % (base, i, ext)
         else:
-            return "%s (%d)" % (obj_name, i)
+            return "%s（副本%d）" % (obj_name, i)
 
     if no_duplicate(obj_name):
         return obj_name
