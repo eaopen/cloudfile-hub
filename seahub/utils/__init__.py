@@ -333,7 +333,20 @@ def is_ldap_user(user):
     """
     return SocialAuthUser.objects.filter(provider__in=[LDAP_PROVIDER, MULTI_LDAP_1_PROVIDER], username=user.username).exists()
 
-def get_no_duplicate_obj_name(obj_name, exist_obj_names):
+def get_no_duplicate_obj_name(obj_name, exist_obj_names, dup_style=None):
+    """Return a name that does not collide with ``exist_obj_names``.
+
+    dup_style controls the numbering style when a collision is resolved:
+
+    * ``None`` (default) keeps the historical ``"xxx (1).ext"`` form, which
+      every existing caller (native web UI, move, wiki pages, metadata views)
+      depends on.
+    * ``"cn"`` switches to ``"xxx（副本1）.ext"``, the copy style requested by
+      EAP when the user picks "keep both". Callers opt in per request.
+
+    修改原因（2026-11-25）：副本命名不能改成全局默认，否则未声明该参数的
+    CloudFile 调用方会被动变更行为；改为由调用方按需传入。
+    """
 
     def no_duplicate(obj_name):
         for exist_obj_name in exist_obj_names:
@@ -342,16 +355,14 @@ def get_no_duplicate_obj_name(obj_name, exist_obj_names):
         return True
 
     def make_new_name(obj_name, i):
-        # 修改原因（2026-11-25）：复制/移动同名时的副本名从 "xxx (1).ext"
-        # 改为 "xxx（副本1）.ext"，与上传（Go fileserver genUniqueName）、
-        # C 层 generate_unique_filename、EAP 的副本口径保持一致。
-        # os.path.splitext 对 .gitignore 返回 ('.gitignore', '')，走 else 分支，
-        # 得到 ".gitignore（副本1）" 而不是 "（副本1）.gitignore"。
         base, ext = os.path.splitext(obj_name)
-        if ext:
-            return "%s（副本%d）%s" % (base, i, ext)
-        else:
+        if (dup_style or '').lower() == 'cn':
+            if ext:
+                return "%s（副本%d）%s" % (base, i, ext)
             return "%s（副本%d）" % (obj_name, i)
+        if ext:
+            return "%s (%d)%s" % (base, i, ext)
+        return "%s (%d)" % (obj_name, i)
 
     if no_duplicate(obj_name):
         return obj_name
@@ -364,9 +375,9 @@ def get_no_duplicate_obj_name(obj_name, exist_obj_names):
             else:
                 i += 1
 
-def check_filename_with_rename(repo_id, parent_dir, obj_name):
+def check_filename_with_rename(repo_id, parent_dir, obj_name, dup_style=None):
     exist_obj_names = list_obj_names_in_dir(repo_id, parent_dir)
-    return get_no_duplicate_obj_name(obj_name, exist_obj_names)
+    return get_no_duplicate_obj_name(obj_name, exist_obj_names, dup_style)
 
 def list_obj_names_in_dir(repo_id, parent_dir):
     cmmts = seafile_api.get_commit_list(repo_id, 0, 1)

@@ -1449,10 +1449,13 @@ class ReposSyncBatchCopyItemView(APIView):
             error_msg = 'Permission denied.'
             return api_error(status.HTTP_403_FORBIDDEN, error_msg)
 
+        # dup_style=cn 时副本命名用「（副本N）」；缺省保持 CloudFile 原生 " (N)"。
+        dup_style = request.data.get('dup_style') or request.GET.get('dup_style')
+
         dirents_map = {}
         dst_dirents = []
         for src_dirent in src_dirents:
-            dst_dirent = check_filename_with_rename(dst_repo_id, dst_parent_dir, src_dirent)
+            dst_dirent = check_filename_with_rename(dst_repo_id, dst_parent_dir, src_dirent, dup_style)
             dst_dirents.append(dst_dirent)
             dirents_map[src_dirent] = dst_dirent
 

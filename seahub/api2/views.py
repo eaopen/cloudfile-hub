@@ -2764,7 +2764,8 @@ class OpMoveView(APIView):
 
         new_obj_names = []
         for obj_name in obj_names:
-            new_obj_name = get_no_duplicate_obj_name(obj_name, dst_obj_names)
+            new_obj_name = get_no_duplicate_obj_name(obj_name, dst_obj_names,
+                                                      request.GET.get('dup_style'))
             new_obj_names.append(new_obj_name)
 
         # move file
@@ -2872,7 +2873,8 @@ class OpCopyView(APIView):
 
         new_obj_names = []
         for obj_name in obj_names:
-            new_obj_name = get_no_duplicate_obj_name(obj_name, dst_obj_names)
+            new_obj_name = get_no_duplicate_obj_name(obj_name, dst_obj_names,
+                                                      request.GET.get('dup_style'))
             new_obj_names.append(new_obj_name)
 
         # copy file
@@ -3281,7 +3283,8 @@ class FileView(APIView):
                                  'You do not have permission to move file.')
 
             filename = os.path.basename(path)
-            new_filename = check_filename_with_rename(dst_repo_id, dst_dir, filename)
+            new_filename = check_filename_with_rename(dst_repo_id, dst_dir, filename,
+                                                      request.GET.get('dup_style'))
             try:
                 seafile_api.move_file(src_repo_id, src_dir,
                                       json.dumps([filename]),
@@ -3332,7 +3335,8 @@ class FileView(APIView):
                                  'You do not have permission to copy file.')
 
             filename = os.path.basename(path)
-            new_filename = check_filename_with_rename(dst_repo_id, dst_dir, filename)
+            new_filename = check_filename_with_rename(dst_repo_id, dst_dir, filename,
+                                                      request.GET.get('dup_style'))
             try:
                 seafile_api.copy_file(src_repo_id, src_dir,
                                       json.dumps([filename]),
