@@ -1591,13 +1591,27 @@ class ReposSyncBatchMoveItemView(APIView):
                 error_msg = _("Can't move folder %s, please check its permission.") % dirent
                 return api_error(status.HTTP_403_FORBIDDEN, error_msg)
 
+        # 修改原因（2026-11-26）：移动同名也要支持副本风格。C 层的 move_file 没有
+        # 请求上下文，只能保持原生 " (1)"；这里先在 Hub 侧算好目标名传给 move_file，
+        # C 层收到不撞名的名字就不会再编号。
+        # 同库同目录移动不参与重名计算，否则会把自己当成冲突。
+        if src_repo_id == dst_repo_id and \
+                src_parent_dir.rstrip('/') == dst_parent_dir.rstrip('/'):
+            dst_dirents = list(src_dirents)
+        else:
+            dup_style = request.data.get('dup_style') or request.GET.get('dup_style')
+            dst_dirents = [
+                check_filename_with_rename(dst_repo_id, dst_parent_dir, dirent, dup_style)
+                for dirent in src_dirents
+            ]
+
         # move file
         result = {}
         try:
             seafile_api.move_file(src_repo_id, src_parent_dir,
                                   json.dumps(src_dirents),
                                   dst_repo_id, dst_parent_dir,
-                                  json.dumps(src_dirents),
+                                  json.dumps(dst_dirents),
                                   replace=False, username=username,
                                   need_progress=0, synchronous=1)
         except Exception as e:
