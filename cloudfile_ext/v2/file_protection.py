@@ -105,7 +105,8 @@ def _scopes(repo_id, paths):
 def view_scopes(repo_id, repo, paths):
     origin = _uuid(repo.origin_repo_id) if repo.is_virtual else repo_id
     root = canonical_path(repo.origin_path) if repo.is_virtual else '/'
-    mapped = [canonical_path(posixpath.join(root, canonical_path(p).lstrip('/'))) for p in paths]
+    mapped = [root if p == '/' else canonical_path(posixpath.join(root, canonical_path(p).lstrip('/')))
+              for p in paths]
     supported = selected(origin)
     scopes = _scopes(origin, mapped) if supported else {}
     return supported, {p: scopes.get(q, (None, None)) for p, q in zip(paths, mapped)}
@@ -138,11 +139,11 @@ def read_subtree(repo_id, path, limit=MAX_SUBTREE):
     prefix = '/' if path == '/' else path + '/'
     with connection.cursor() as cursor:
         cursor.execute(
-            f'SELECT path FROM {protection_table} '
+            f'SELECT path,entry_type FROM {protection_table} '
             f'WHERE repo_id=%s AND (path=%s OR LEFT(path,%s)=%s) '
             f'ORDER BY path LIMIT {int(limit)}',
             [repo_id, path, len(prefix), prefix])
-        return [row[0] for row in cursor.fetchall()]
+        return cursor.fetchall()
 
 
 def _admin(user):
@@ -349,9 +350,11 @@ class FileProtectionSubtree(APIView):
                 raise ValueError()
             repo_id = _uuid(request.query_params['repo_id'])
             path = canonical_path(request.query_params['path'])
-            if not Authority(request.user.username).effective(repo_id, path, 'dir').can_read:
+            authority = Authority(request.user.username)
+            if not authority.effective(repo_id, path, 'dir').can_read:
                 raise PermissionError()
-            items = read_subtree(repo_id, path)
+            items = [target for target, kind in read_subtree(repo_id, path)
+                     if authority.effective(repo_id, target, kind).can_read]
             return _reply({'protection_supported': selected(repo_id),
                            'protected': bool(items), 'items': items})
         except Exception as err:
