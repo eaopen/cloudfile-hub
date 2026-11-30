@@ -5,8 +5,8 @@ repository path and its immutable native file version. Native fileservers
 enforce it at Branch(master) publication; Hub handles management and display.
 """
 import hashlib
+import posixpath
 import re
-import stat
 from uuid import UUID
 
 from django.db import connection, transaction
@@ -57,12 +57,8 @@ def _tables():
                  ('cf_file_protection', 'cf_audit_event', 'Branch'))
 
 
-def read_batch(repo_id, paths):
-    """One indexed display query; OFF repositories never touch Protection SQL."""
-    if len(paths) > MAX_DISPLAY or any(_path(p) != p for p in paths):
-        raise ValueError("invalid protection batch")
-    if not selected(repo_id):
-        return {}
+def _direct_rows(repo_id, paths):
+    """Read sparse records through the repository/path hash index."""
     hashes = {hashlib.sha256(p.encode('utf-8')).digest(): p for p in paths}
     if not hashes:
         return {}
@@ -85,6 +81,42 @@ def read_batch(repo_id, paths):
             raise ProtectionUnavailable("file protection state inconsistent")
         result[key] = file_id
     return {hashes[key]: value for key, value in result.items()}
+
+
+def _scopes(repo_id, paths):
+    if len(paths) > MAX_DISPLAY:
+        raise ValueError("invalid protection batch")
+    parents = {}
+    for path in paths:
+        canonical_path(path)
+        part = path
+        while part != '/' and part not in parents:
+            parent = posixpath.dirname(part)
+            parents[part] = parent
+            part = parent
+    rows = _direct_rows(repo_id, parents)
+    scopes = {'/': (None, None)}
+    for part in sorted(parents, key=len):
+        direct, inherited = scopes[parents[part]]
+        scopes[part] = (rows.get(part), direct or inherited)
+    return {p: scopes[p] for p in paths}
+
+
+def view_scopes(repo_id, repo, paths):
+    origin = _uuid(repo.origin_repo_id) if repo.is_virtual else repo_id
+    root = canonical_path(repo.origin_path) if repo.is_virtual else '/'
+    mapped = [canonical_path(posixpath.join(root, canonical_path(p).lstrip('/'))) for p in paths]
+    supported = selected(origin)
+    scopes = _scopes(origin, mapped) if supported else {}
+    return supported, {p: scopes.get(q, (None, None)) for p, q in zip(paths, mapped)}
+
+
+def read_batch(repo_id, paths):
+    """Effective protection for callers which have already checked read access."""
+    if not selected(repo_id):
+        return {}
+    return {path: direct or inherited for path, (direct, inherited) in _scopes(repo_id, paths).items()
+            if direct or inherited}
 
 
 def _reply(data, status=200):
@@ -121,21 +153,29 @@ def _admin(user):
         raise PermissionError("library management permission required")
 
 
-def _regular_file(repo_id, path):
-    repo = seafile_api.get_repo(repo_id)
-    if repo is None or repo.is_virtual or repo.encrypted or repo.version != 1:
+def _object_version(repo_id, path, kind, *, allow_virtual=False, repo=None):
+    if repo is None:
+        repo = seafile_api.get_repo(repo_id)
+    if repo is None or (repo.is_virtual and not allow_virtual) or repo.encrypted or repo.version != 1:
         raise ValueError("unsupported native repository")
-    entry = seafile_api.get_dirent_by_path(repo_id, path)
-    if entry is None or not stat.S_ISREG(entry.mode):
-        raise FileNotFoundError("file missing")
-    file_id = getattr(entry, 'obj_id', None) or getattr(entry, 'id', None)
     head = getattr(repo, 'head_cmmt_id', None)
-    if not HEX40.fullmatch(str(file_id)) or not HEX40.fullmatch(str(head)):
-        raise ProtectionUnavailable("native file version unavailable")
-    return file_id, head
+    if not HEX40.fullmatch(str(head)):
+        raise ProtectionUnavailable("native repository head unavailable")
+    lookup = (seafile_api.get_dir_id_by_commit_and_path if kind == 'dir'
+              else seafile_api.get_file_id_by_commit_and_path)
+    object_id = lookup(repo_id, head, path)
+    if object_id is None:
+        raise FileNotFoundError("object missing")
+    if not HEX40.fullmatch(str(object_id)):
+        raise ProtectionUnavailable("native object version unavailable")
+    return object_id, head
 
 
-def _virtual_views_current(cursor, branch_table, repo_id, path, file_id):
+def _regular_file(repo_id, path):
+    return _object_version(repo_id, path, 'file')
+
+
+def _virtual_views_current(cursor, branch_table, repo_id, path, file_id, kind='file', origin_head=None):
     """Origin Branch is held: virtual publishers take it before their Branch.
 
     An accepted virtual write may still be awaiting native merge. Do not freeze
@@ -153,29 +193,47 @@ def _virtual_views_current(cursor, branch_table, repo_id, path, file_id):
     for virtual_id, prefix, head in rows:
         if not isinstance(prefix, str) or canonical_path(prefix) != prefix:
             raise ProtectionUnavailable("invalid virtual path")
-        relative = path if prefix == '/' else path[len(prefix):] if path.startswith(prefix + '/') else None
-        if relative is None:
+        expected = file_id
+        if prefix == path:
+            relative = '/'
+        elif prefix == '/' or path.startswith(prefix + '/'):
+            relative = path[len(prefix):] if prefix != '/' else path
+        elif kind == 'dir' and prefix.startswith(path + '/'):
+            relative = '/'
+            expected = seafile_api.get_dir_id_by_commit_and_path(repo_id, origin_head, prefix)
+            if not expected:
+                return False
+        else:
             continue
         if not HEX40.fullmatch(str(head)):
             raise ProtectionUnavailable("virtual head unavailable")
-        if seafile_api.get_file_id_by_commit_and_path(virtual_id, head, relative) != file_id:
+        lookup = (seafile_api.get_dir_id_by_commit_and_path if kind == 'dir'
+                  else seafile_api.get_file_id_by_commit_and_path)
+        if lookup(virtual_id, head, relative) != expected:
             return False
     return True
 
 
-def _state_change(user, body, protect):
-    if not isinstance(body, dict) or set(body) != {'repo_id', 'path', 'expected_file_id'}:
+def _state_change(user, body, protect, *, v2=False):
+    version_key = 'expected_object_id' if v2 else 'expected_file_id'
+    fields = {'repo_id', 'path', version_key}
+    if v2:
+        fields.add('entry_type')
+    if not isinstance(body, dict) or set(body) != fields:
         raise ValueError("explicit native file version required")
     repo_id, path = _uuid(body['repo_id']), _path(body['path'])
-    expected = body['expected_file_id']
+    kind = body.get('entry_type', 'file')
+    if kind not in ('file', 'dir'):
+        raise ValueError("invalid entry type")
+    expected = body[version_key]
     if not isinstance(expected, str) or not HEX40.fullmatch(expected):
         raise ValueError("expected_file_id invalid")
     _admin(user)
     if not selected(repo_id):
         return _reply({'code': 'PROTECTION_NOT_ENABLED'}, 409)
-    if not Authority(user.username).effective(repo_id, path, 'file').can_read:
+    if not Authority(user.username).effective(repo_id, path, kind).can_read:
         raise PermissionError("native file read denied")
-    file_id, original_head = _regular_file(repo_id, path)
+    file_id, original_head = (_regular_file(repo_id, path) if kind == 'file' else _object_version(repo_id, path, kind))
     if file_id != expected:
         return _reply({'code': 'FILE_VERSION_CHANGED'}, 409)
     table, audit_table, branch_table = _tables()
@@ -190,34 +248,37 @@ def _state_change(user, body, protect):
                 return _reply({'code': 'FILE_VERSION_CHANGED'}, 409)
             if not enabled(repo_id, 'protection', locked=True):
                 return _reply({'code': 'PROTECTION_NOT_ENABLED'}, 409)
-            if protect and not _virtual_views_current(cursor, branch_table, repo_id, path, file_id):
+            if _scopes(repo_id, [path])[path][1]:
+                return _reply({'code': 'INHERITED_PROTECTION'}, 409)
+            if protect and not _virtual_views_current(cursor, branch_table, repo_id, path, file_id, kind, original_head):
                 return _reply({'code': 'VIRTUAL_REPO_SYNC_PENDING'}, 409)
             cursor.execute(
-                f'SELECT file_id,path FROM {table} WHERE repo_id=%s AND path_hash=%s FOR UPDATE',
+                f'SELECT file_id,path,entry_type FROM {table} WHERE repo_id=%s AND path_hash=%s FOR UPDATE',
                 [repo_id, digest])
             current = cursor.fetchone()
-            if current and current[1] != path:
+            if current and (current[1] != path or current[2] != kind):
                 raise ProtectionUnavailable("protection hash collision")
             if protect:
                 if current and current[0] != file_id:
                     return _reply({'code': 'PROTECTION_CONFLICT'}, 409)
                 if current is None:
                     cursor.execute(
-                        f'INSERT INTO {table}(repo_id,path_hash,path,file_id,protected_by,protected_at) '
-                        f'VALUES (%s,%s,%s,%s,%s,UTC_TIMESTAMP(6))',
-                        [repo_id, digest, path, file_id, user.username])
-            else:
-                if current is None:
-                    return _reply({'protected': False, 'file_id': file_id})
+                        f'INSERT INTO {table}(repo_id,path_hash,path,file_id,entry_type,protected_by,protected_at) '
+                        f'VALUES (%s,%s,%s,%s,%s,%s,UTC_TIMESTAMP(6))',
+                        [repo_id, digest, path, file_id, kind, user.username])
+            elif current is not None:
                 cursor.execute(f'DELETE FROM {table} WHERE repo_id=%s AND path_hash=%s',
                                [repo_id, digest])
             if (protect and current is None) or (not protect and current is not None):
                 cursor.execute(
                     f'INSERT INTO {audit_table}(repo_id,object_type,object_id,operation,operator,source,'
                     f'source_path,path_hash,commit_id,result,occurred_at) '
-                    f"VALUES (%s,'file',%s,%s,%s,'web',%s,%s,%s,'success',UTC_TIMESTAMP(6))",
-                    [repo_id, file_id, 'file_protect' if protect else 'file_unprotect',
+                    f"VALUES (%s,%s,%s,%s,%s,'web',%s,%s,%s,'success',UTC_TIMESTAMP(6))",
+                    [repo_id, kind, file_id, kind + ('_protect' if protect else '_unprotect'),
                      user.username, path if len(path) <= 1000 else None, digest, original_head])
+    if v2:
+        return _reply({'protected': protect, 'direct': protect, 'inherited': False,
+                       'entry_type': kind, 'object_id': file_id})
     return _reply({'protected': protect, 'file_id': file_id})
 
 
@@ -298,22 +359,68 @@ class FileProtectionSubtree(APIView):
 
 
 class FileProtect(APIView):
+    v2 = False
     authentication_classes = (TokenAuthentication, SessionAuthentication)
     permission_classes = (IsAuthenticated,)
 
     def post(self, request):
         try:
-            return _state_change(request.user, request.data, True)
+            return _state_change(request.user, request.data, True, v2=self.v2)
         except Exception as err:
             return _failure(err)
 
 
 class FileUnprotect(APIView):
+    v2 = False
     authentication_classes = (TokenAuthentication, SessionAuthentication)
     permission_classes = (IsAuthenticated,)
 
     def post(self, request):
         try:
-            return _state_change(request.user, request.data, False)
+            return _state_change(request.user, request.data, False, v2=self.v2)
+        except Exception as err:
+            return _failure(err)
+
+class ObjectProtectionStatus(FileProtectionStatus):
+    def _status(self, request, batch):
+        body = request.data if batch else request.query_params
+        key = 'paths' if batch else 'path'
+        if set(body) != {'repo_id', 'entry_type', key}:
+            raise ValueError("invalid protection request")
+        repo_id, kind = _uuid(body['repo_id']), body['entry_type']
+        paths = body[key] if batch else [body[key]]
+        if kind not in ('file', 'dir') or not isinstance(paths, list) or not 1 <= len(paths) <= MAX_BATCH:
+            raise ValueError("invalid protection batch")
+        authority = Authority(request.user.username)
+        versions = {}
+        repo = seafile_api.get_repo(repo_id)
+        for path in paths:
+            if kind == 'dir':
+                canonical_path(path)
+            else:
+                _path(path)
+            if not authority.effective(repo_id, path, kind).can_read:
+                raise PermissionError()
+            versions[path], _ = _object_version(repo_id, path, kind, allow_virtual=True, repo=repo)
+        supported, scopes = view_scopes(repo_id, repo, paths)
+        items = []
+        for path in paths:
+            direct, inherited = scopes[path]
+            items.append({'path': path, 'entry_type': kind, 'object_id': versions[path],
+                          'protected': bool(direct or inherited), 'direct': bool(direct),
+                          'inherited': bool(inherited), 'native_repo': not repo.is_virtual})
+        if batch:
+            return _reply({'protection_supported': supported, 'items': items})
+        return _reply(dict(items[0], protection_supported=supported))
+
+    def get(self, request):
+        try:
+            return self._status(request, False)
+        except Exception as err:
+            return _failure(err)
+
+    def post(self, request):
+        try:
+            return self._status(request, True)
         except Exception as err:
             return _failure(err)

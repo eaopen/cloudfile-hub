@@ -55,7 +55,8 @@ def directory_page(request, repo_id):
     except ValueError:
         return api_error(status.HTTP_400_BAD_REQUEST, 'start/limit invalid.')
     from seaserv import seafile_api
-    if not seafile_api.get_repo(repo_id):
+    repo = seafile_api.get_repo(repo_id)
+    if not repo:
         return api_error(status.HTTP_404_NOT_FOUND, 'Library %s not found.' % repo_id)
     try:
         # Not CE check_folder_permission: a directory-only ACL grant must page
@@ -92,19 +93,18 @@ def directory_page(request, repo_id):
         for item, metadata in zip(response.data['dirent_list'], page_tags(repo_id, page['items'])):
             item.update(metadata)
         # Display-only projection: one indexed read, never an editable SYS tag.
-        from .file_protection import read_batch
-        paths = [path for _, path, kind, _ in page['items'] if kind == 'file']
+        from .file_protection import view_scopes
+        paths = [path for _, path, _, _ in page['items']]
         try:
-            protected = read_batch(repo_id, paths)
+            _, scopes = view_scopes(repo_id, repo, paths)
             response.data['protection_status'] = 'OK'
             for item, (_, path, kind, _) in zip(response.data['dirent_list'], page['items']):
-                if kind == 'file':
-                    item['protected'] = path in protected
+                direct, inherited = scopes[path]
+                item['protected'] = bool(direct or inherited)
         except Exception:
             logger.exception('CloudFile directory protection metadata unavailable')
             response.data['protection_status'] = 'FAILED'
             for item in response.data['dirent_list']:
-                if item['type'] == 'file':
-                    item['protected'] = None
+                item['protected'] = None
     response['Cache-Control'] = 'no-store'
     return response

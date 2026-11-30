@@ -88,6 +88,33 @@ class ProtectionContractTests(unittest.TestCase):
     # ancestor of a protected file only surfaces a generic fileserver error.
     # These tests pin the lookup that lets the caller name the actual blocker.
 
+    def test_directory_version_checks_every_overlapping_virtual_root(self):
+        cursor = MagicMock()
+        virtual = '22222222-2222-4222-8222-222222222222'
+        origin_head = 'e' * 40
+        for prefix, relative in [('/root', '/published'), ('/root/published', '/'),
+                                 ('/root/published/empty', '/')]:
+            cursor.fetchall.return_value = [(virtual, prefix, HEAD)]
+            def lookup(repo, head, path):
+                if repo == REPO:
+                    self.assertEqual((head, path), (origin_head, prefix))
+                    return FILE_ID
+                self.assertEqual((repo, head, path), (virtual, HEAD, relative))
+                return 'c' * 40
+            with self.subTest(prefix=prefix), patch.object(
+                    protection.seafile_api, 'get_dir_id_by_commit_and_path', side_effect=lookup):
+                self.assertFalse(protection._virtual_views_current(
+                    cursor, '`native`.`Branch`', REPO, '/root/published', FILE_ID, 'dir', origin_head))
+
+    def test_directory_inheritance_uses_whole_segments_and_preserves_direct_records(self):
+        entries = {'/design': 'd', FILE: FILE_ID}
+        paths = [FILE, '/design/sub/new', '/design-draft/a', '/design']
+        with patch.object(protection, '_direct_rows', return_value=entries) as read:
+            scopes = protection._scopes(REPO, paths)
+        self.assertEqual(scopes, {FILE: (FILE_ID, 'd'), '/design/sub/new': (None, 'd'),
+                                  '/design-draft/a': (None, None), '/design': ('d', None)})
+        self.assertEqual(read.call_count, 1)
+
     def test_read_subtree_is_scoped_to_the_directory_prefix(self):
         cursor = MagicMock()
         cursor.fetchall.return_value = [(FILE,), ('/design/sub/part.prt',)]
@@ -116,7 +143,7 @@ class ProtectionContractTests(unittest.TestCase):
             self.assertEqual(protection.read_subtree(REPO, '/design'), [])
 
     def test_subtree_view_returns_the_blocking_paths(self):
-        request = SimpleNamespace(username='reader@example.com',
+        request = SimpleNamespace(user=SimpleNamespace(username='reader@example.com'),
                                   query_params={'repo_id': REPO, 'path': '/design'})
         with patch.object(protection, 'selected', return_value=True), \
              patch.object(protection, 'read_subtree', return_value=[FILE]), \
@@ -129,7 +156,7 @@ class ProtectionContractTests(unittest.TestCase):
         authority.return_value.effective.assert_called_once_with(REPO, '/design', 'dir')
 
     def test_subtree_view_hides_paths_from_readers_without_access(self):
-        request = SimpleNamespace(username='reader@example.com',
+        request = SimpleNamespace(user=SimpleNamespace(username='reader@example.com'),
                                   query_params={'repo_id': REPO, 'path': '/design'})
         with patch.object(protection, 'read_subtree') as read, \
              patch.object(protection, 'Authority') as authority:
