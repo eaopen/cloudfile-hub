@@ -1199,3 +1199,7 @@ if getattr(settings, 'ENABLE_SEAFILE_AI', False):
     urlpatterns += [
         re_path(r'^api/v2.1/ai/', include('seahub.ai.urls')),
     ]
+
+if getattr(settings, 'CF_ENABLE_FILE_MCP', False):
+    from cloudfile_ext.v2.mcp import FileMCP
+    urlpatterns.insert(0, path('mcp', FileMCP.as_view(), name='cloudfile-file-mcp'))
