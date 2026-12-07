@@ -9,8 +9,8 @@ from django.db import connection, transaction
 from django.utils.module_loading import import_string
 
 from . import library_cache
-from .acl_policy import Principal, Decision, PolicyError, Rule, canonical_path, resolve
-from .acl_store import ACLStore, uuid
+from .acl_policy import Principal, Decision, PolicyError, Rule, canonical_path, resolve, within
+from .acl_store import ACLStore, RevisionConflict, uuid
 from .schema import identifier
 
 NAMESPACE = 'cf-acl-rules-v1'
@@ -68,8 +68,11 @@ def _decode_rules(repo_id):
 def library_rules(rules, repo_id, ttl):
     """All sparse rules of one library, or None over the shared budget
     (callers then read per-directory candidates). SQL failure denies."""
+    # Native directory moves commit ACL keys and master HEAD atomically.
+    # A slow pre-move reader can only populate the old HEAD namespace.
+    version = rules.current_head(repo_id) if ttl and isinstance(rules, ACLStore) else None
     return library_cache.snapshot(NAMESPACE, repo_id, ttl, lambda: rules.library(repo_id),
-                                  lambda rows: [astuple(rule) for rule in rows], _decode_rules(repo_id))
+                                  lambda rows: [astuple(rule) for rule in rows], _decode_rules(repo_id), version=version)
 
 
 def subject_adapter(config):
@@ -141,19 +144,19 @@ class Authority:
         self._library = {}
         self._rule_paths = {}
 
+    def _index_rules(self, repo_id, rows):
+        matched = None if rows is None else [r for r in rows if self.principal.matches(r)]
+        self._library[repo_id] = matched
+        if matched is not None:
+            buckets = {}
+            for rule in matched:
+                buckets.setdefault(rule.path, []).append(rule)
+            self._rule_paths[repo_id] = buckets
+
     def _rules(self, repo_id, directory):
         if repo_id not in self._library:
             rows = library_rules(self.store, repo_id, cache_ttl() if self.cache_rules else 0)
-            # One shared library snapshot for both read and write checks.
-            # Per-request path buckets avoid rescanning every rule per child
-            # of a large directory page; these are NOT another Redis cache.
-            matched = None if rows is None else [r for r in rows if self.principal.matches(r)]
-            self._library[repo_id] = matched
-            if matched is not None:
-                buckets = {}
-                for rule in matched:
-                    buckets.setdefault(rule.path, []).append(rule)
-                self._rule_paths[repo_id] = buckets
+            self._index_rules(repo_id, rows)
         if self._library[repo_id] is None:
             return [r for r, _ in self.store.candidates(repo_id, directory, self.principal)]
         from .acl_policy import ancestors
@@ -225,6 +228,45 @@ class Authority:
         if self._repos[repo_id] == 1 and decision.can_write:
             return Decision('r', decision.qualified_root, decision.from_rule)
         return decision
+
+    def directory_move(self, repo_id, source, target):
+        """Prove uniform intervals between explicit ACL boundaries.
+
+        Return False for an ambiguous interval so native code runs its existing
+        exact-path preflight. A destination configuration conflict is permanent.
+        """
+        canonical_path(source)
+        canonical_path(target)
+        if within(source, target) or within(target, source):
+            raise PolicyError('overlapping directory move')
+        rows = self.store.library(repo_id)
+        if rows is None:
+            raise ACLUnavailable('ACL snapshot too large')
+        self._index_rules(repo_id, rows)
+        for path in {source, target, posixpath.dirname(source), posixpath.dirname(target)}:
+            if not self.effective(repo_id, path).can_write:
+                raise PermissionError()
+        if repo_id in self._virtual:
+            raise PolicyError('virtual directory move is unsupported')
+        for row in rows:
+            if within(row.path, target):
+                raise RevisionConflict()
+            if within(row.path, source):
+                canonical_path(target + row.path[len(source):])
+        for row in rows:
+            if not self.principal.matches(row):
+                continue
+            if within(row.path, source) and not self.effective(repo_id, row.path).can_write:
+                # Stored rules may outlive their directory. A point lookup can
+                # prove a denial without expanding a large immutable subtree.
+                if self.api.get_dir_id_by_path(repo_id, row.path):
+                    raise PermissionError()
+                return False
+            # A rule applying only at its own directory can give its children
+            # a different decision even when no child has an explicit rule.
+            if not row.inherit and within(row.path, source):
+                return False
+        return True
 
     def library_view(self, repo_id):
         """Inputs every decision in this library depends on, besides the principal.

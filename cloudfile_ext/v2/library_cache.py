@@ -31,7 +31,7 @@ def invalidate(namespace, repo_id):
         logger.warning('CloudFile %s cache invalidation failed for %s', namespace, repo_id)
 
 
-def snapshot(namespace, repo_id, seconds, read, encode, decode):
+def snapshot(namespace, repo_id, seconds, read, encode, decode, *, version=None):
     """Return read() for repo_id, shared for at most `seconds`.
 
     read() may return None ("over budget"); that marker is cached too.
@@ -43,6 +43,8 @@ def snapshot(namespace, repo_id, seconds, read, encode, decode):
         try:
             generation = cache.get('%s:gen:%s' % (namespace, repo_id)) or '0'
             key = '%s:%s:%s' % (namespace, generation, repo_id)
+            if version is not None:
+                key += ":" + version
             value = cache.get(key)
         except Exception:
             key = value = None
