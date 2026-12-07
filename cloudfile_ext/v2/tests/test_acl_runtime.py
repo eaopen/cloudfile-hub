@@ -31,6 +31,36 @@ class RuntimeTests(TestCase):
         api.get_dir_id_by_path.return_value = 'directory-object'
         return Authority('native@auth.local', principal=P, rules=rules, api=api)
 
+    def test_pure_directory_move_uses_sparse_rules(self):
+        auth = self.authority(base='rw')
+        self.assertTrue(auth.directory_move(RID, '/projects', '/archive'))
+        auth.api.list_dir_by_dir_id.assert_not_called()
+        auth.api.get_dir_id_by_path.assert_not_called()
+
+    def test_move_with_child_exception_requests_exact_checks(self):
+        for permission, inherit in [('r', True), ('rw', False)]:
+            auth = self.authority(base='rw', permission=permission, inherit=inherit)
+            auth.api.get_dir_id_by_path.return_value = None
+            self.assertFalse(auth.directory_move(RID, '/projects', '/archive'))
+
+    def test_existing_readonly_child_denies_without_tree_walk(self):
+        auth = self.authority(base='rw', permission='r')
+        with self.assertRaises(PermissionError):
+            auth.directory_move(RID, '/projects', '/archive')
+        auth.api.get_dir_id_by_path.assert_called_once_with(RID, '/projects/shared')
+        auth.api.list_dir_by_dir_id.assert_not_called()
+
+    def test_move_refuses_any_subject_destination_conflict(self):
+        from cloudfile_ext.v2.acl_store import RevisionConflict
+        auth = self.authority(base='rw')
+        with self.assertRaises(RevisionConflict):
+            auth.directory_move(RID, '/archive', '/projects')
+
+    def test_move_refuses_readonly_destination_parent(self):
+        auth = self.authority(base='r')
+        with self.assertRaises(PermissionError):
+            auth.directory_move(RID, '/projects/shared', '/archive/shared')
+
     def test_directory_only_access_requires_both_share_and_permission(self):
         auth = self.authority()
         for path in ('/projects/shared', '/projects/shared/sub'):

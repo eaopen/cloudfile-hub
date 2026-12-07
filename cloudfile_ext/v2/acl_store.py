@@ -85,6 +85,15 @@ class ACLStore:
         return self._read('repo_id=%s AND path_hash IN (' + ','.join(['%s'] * len(hashes)) + ') AND ' + selector,
                           [uuid(repo_id), *hashes, *args])
 
+    def current_head(self, repo_id):
+        with self.connection.cursor() as cursor:
+            cursor.execute('SELECT commit_id FROM ' + self.branch +
+                           " WHERE repo_id=%s AND name='master'", [uuid(repo_id)])
+            row = cursor.fetchone()
+        if not row or not isinstance(row[0], str) or len(row[0]) != 40:
+            raise StoredACLError('missing native ACL cache head')
+        return row[0]
+
     def library(self, repo_id):
         """All sparse rules of one library for the shared cache; None over budget."""
         with self.connection.cursor() as cursor:

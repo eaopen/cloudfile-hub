@@ -414,6 +414,14 @@ class NativeACLCheck(APIView):
             return response({'code': 'NATIVE_AUTH_REQUIRED'}, 403)
         try:
             data = request.data
+            if set(data) == {'username', 'repo_id', 'move_source', 'move_target'}:
+                uuid(data['repo_id'])
+                if not isinstance(data['username'], str) or not 0 < len(data['username']) <= 255:
+                    raise ValueError()
+                proven = Authority(data['username'], cache_rules=False).directory_move(
+                    data['repo_id'], data['move_source'], data['move_target'])
+                return response({'contract': 'cf-acl-move-v1', 'allowed': proven,
+                                 'check_paths': not proven})
             # Internal listing batch: one trusted call returns one permission
             # per supplied path, with null for hidden entries. Existing atomic
             # read/write checks retain their all-or-deny behaviour.

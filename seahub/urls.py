@@ -9,7 +9,7 @@ from cloudfile_ext.v2.oidc import oidc_login
 from cloudfile_ext.v2.search.http import SearchQuery
 from cloudfile_ext.v2.operation_logs import OperationLogs
 from cloudfile_ext.v2.rust_edit import RustLocalEditOpen, RustCheckoutInfo
-from cloudfile_ext.v2.file_protection import FileProtectionStatus, FileProtectionSubtree, FileProtect, FileUnprotect
+from cloudfile_ext.v2.file_protection import ObjectProtectionStatus, FileProtectionStatus, FileProtectionSubtree, FileProtect, FileUnprotect
 
 from seahub.api2.endpoints.file_comments import FileCommentsView, FileCommentView, FileCommentRepliesView, \
     FileCommentReplyView
@@ -249,6 +249,9 @@ urlpatterns = [
     path('api/v2.1/cloudfile/authorization/v1/directory-entries/', DirectoryEntries.as_view()),
     path('api/v2.1/cloudfile/repos/<str:repo_id>/upload-session/', UploadSession.as_view()),
     path('api/v2.1/cloudfile/tags/batch/', TagBatch.as_view()),
+    path('api/v2.1/cloudfile/protection/v2/status/', ObjectProtectionStatus.as_view()),
+    path('api/v2.1/cloudfile/protection/v2/protect/', FileProtect.as_view(v2=True)),
+    path('api/v2.1/cloudfile/protection/v2/unprotect/', FileUnprotect.as_view(v2=True)),
     path('api/v2.1/cloudfile/protection/v1/status/', FileProtectionStatus.as_view()),
     path('api/v2.1/cloudfile/protection/v1/subtree/', FileProtectionSubtree.as_view()),
     path('api/v2.1/cloudfile/protection/v1/protect/', FileProtect.as_view()),
@@ -1196,3 +1199,7 @@ if getattr(settings, 'ENABLE_SEAFILE_AI', False):
     urlpatterns += [
         re_path(r'^api/v2.1/ai/', include('seahub.ai.urls')),
     ]
+
+if getattr(settings, 'CF_ENABLE_FILE_MCP', False):
+    from cloudfile_ext.v2.mcp import FileMCP
+    urlpatterns.insert(0, path('mcp', FileMCP.as_view(), name='cloudfile-file-mcp'))
