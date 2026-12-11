@@ -6,6 +6,7 @@ libraries are scanned with fixed-commit directory pages; existing indexes are
 neither cleared nor globally rebuilt.
 """
 import argparse
+import copy
 import fcntl
 import hashlib
 import json
@@ -15,6 +16,7 @@ from pathlib import Path
 import posixpath
 import stat
 import time
+from urllib.error import HTTPError
 
 from .client import ResponseTooLarge, SearchUnavailable, normalize_path
 from .documents import ancestor_paths
@@ -64,11 +66,14 @@ class Indexer:
     def __init__(self, client, native):
         self.client, self.native = client, native
 
+    def acknowledge(self, task):
+        confirm(self.client, task)
+
     def remove(self, repo_id, path):
         predicate = 'repo_id = ' + json.dumps(repo_id)
         if path != '/':
             predicate += ' AND (path = ' + json.dumps(path, ensure_ascii=False) + ' OR dirs IN ' + json.dumps([path], ensure_ascii=False) + ')'
-        confirm(self.client, self.client.call('POST', self.client.index_path + '/documents/delete', {'filter': predicate}))
+        self.acknowledge(self.client.call('POST', self.client.index_path + '/documents/delete', {'filter': predicate}))
 
     def upsert(self, repo, path, entry, tags):
         directory = stat.S_ISDIR(entry.mode)
@@ -81,37 +86,7 @@ class Indexer:
 
     def publish(self, documents):
         if documents:
-            confirm(self.client, self.client.call('PUT', self.client.index_path + '/documents', documents))
-
-    def scan(self, repo, root):
-        pending, documents = [root], []
-        while pending:
-            parent, offset = pending.pop(), 0
-            while True:
-                entries = self.native.list_dir_by_commit_and_path(repo.id, repo.head_cmmt_id, parent, offset, 200)
-                if entries is None:
-                    raise SearchUnavailable('native directory snapshot unavailable')
-                refs = []
-                for entry in entries:
-                    path = normalize_path(posixpath.join(parent, entry.obj_name))
-                    if stat.S_ISDIR(entry.mode):
-                        pending.append(path)
-                        kind = 'dir'
-                    elif stat.S_ISREG(entry.mode):
-                        kind = 'file'
-                    else:
-                        raise SearchUnavailable('unsupported native object')
-                    refs.append((path, kind))
-                tags = tag_labels(repo.id, refs)
-                for entry, (path, _) in zip(entries, refs):
-                    documents.append(self.upsert(repo, path, entry, {path: [None, tags[path]]}))
-                    if len(documents) == 200:
-                        self.publish(documents)
-                        documents = []
-                offset += len(entries)
-                if len(entries) < 200:
-                    break
-        self.publish(documents)
+            self.acknowledge(self.client.call('PUT', self.client.index_path + '/documents', documents))
 
     def scan_slice(self, repo, progress, max_pages=10):
         """Index at most max_pages native directory windows from one fixed HEAD.
@@ -129,7 +104,7 @@ class Indexer:
         scanned = 0
         while pending and scanned < max_pages:
             frame = pending[-1]
-            if not isinstance(frame, dict) or set(frame) != {'path', 'offset'}:
+            if not isinstance(frame, dict) or set(frame) not in ({'path', 'offset'}, {'path', 'offset', 'names'}):
                 raise SearchUnavailable('invalid initial index frame')
             parent, offset = normalize_path(frame['path']), frame['offset']
             if type(offset) is not int or not 0 <= offset <= 2147483447:
@@ -139,6 +114,9 @@ class Indexer:
                 raise SearchUnavailable('native directory snapshot unavailable')
             documents, subdirs, seen = [], [], set()
             refs = []
+            selected = frame.get('names')
+            selected_set = set(selected) if selected is not None else None
+            matched = []
             for entry in entries:
                 name = getattr(entry, 'obj_name', None)
                 if (not isinstance(name, str) or not name or name in ('.', '..') or
@@ -147,6 +125,9 @@ class Indexer:
                 if name in seen:
                     raise SearchUnavailable('duplicate native entry name')
                 seen.add(name)
+                if selected_set is not None and name not in selected_set:
+                    continue
+                matched.append(entry)
                 child = normalize_path(posixpath.join(parent, name))
                 if stat.S_ISDIR(entry.mode):
                     subdirs.append(child)
@@ -156,33 +137,34 @@ class Indexer:
                 else:
                     raise SearchUnavailable('unsupported native object')
                 refs.append((child, kind))
-            tags = tag_labels(repo.id, refs)
-            for entry, (child, _) in zip(entries, refs):
-                documents.append(self.upsert(repo, child, entry, {child: [None, tags[child]]}))
-            self.publish(documents)
+            if 'prune_against' in progress:
+                # Traverse the old tree; a replacement of either kind at the target
+                # path owns the same document id and must survive.
+                target = progress['prune_against']
+                stale = [doc_id(repo.id, child) for child, _ in refs
+                         if not self.native.get_file_id_by_commit_and_path(repo.id, target, child)
+                         and not self.native.get_dir_id_by_commit_and_path(repo.id, target, child)]
+                if stale:
+                    self.acknowledge(self.client.call('POST', self.client.index_path +
+                                                      '/documents/delete-batch', stale))
+            else:
+                tags = tag_labels(repo.id, refs)
+                for entry, (child, _) in zip(matched, refs):
+                    documents.append(self.upsert(repo, child, entry, {child: [None, tags[child]]}))
+                self.publish(documents)
             # Mutate the stack only after the async Meilisearch task is
             # confirmed. On failure the next run can safely repeat the page.
+            remaining = sorted(selected_set - seen) if selected_set is not None else None
+            if remaining and len(entries) < 200:
+                raise SearchUnavailable('diff target missing from pinned directory')
             pending.pop()
-            if len(entries) == 200:
-                pending.append(dict(path=parent, offset=offset + 200))
+            if len(entries) == 200 and remaining != []:
+                pending.append(dict(frame, offset=offset + 200, **({'names': remaining} if remaining is not None else {})))
             pending.extend(dict(path=child, offset=0) for child in reversed(subdirs))
             if len(pending) > 10000:
                 raise SearchUnavailable('initial index traversal too wide')
             scanned += 1
         return not pending
-
-    def refresh(self, repo, path, subtree=True):
-        entry = self.native.get_dirent_by_path(repo.id, path)
-        if entry is None:
-            self.remove(repo.id, path)
-            return
-        if not (stat.S_ISDIR(entry.mode) or stat.S_ISREG(entry.mode)):
-            raise SearchUnavailable('unsupported native object')
-        kind = 'dir' if stat.S_ISDIR(entry.mode) else 'file'
-        tags = tag_labels(repo.id, [(path, kind)])
-        self.publish([self.upsert(repo, path, entry, {path: [None, tags[path]]})])
-        if subtree and kind == 'dir':
-            self.scan(repo, path)
 
     def sweep(self, repo, after):
         """Keyset-scan at most 200 sparse native UUID rows per repo per tick.
@@ -205,16 +187,17 @@ class Indexer:
                  'dir' if is_dir else 'file')
                 for _, parent, filename, is_dir in page]
         labels = tag_labels(repo.id, refs)
+        paths = {doc_id(repo.id, path): path for path, _ in refs}
+        rows = self.client.call('POST', self.client.index_path + '/documents/fetch',
+                                dict(ids=list(paths), fields=['id', 'name', 'tags'], limit=len(paths)))['results']
         documents = []
-        for path, kind in refs:
-            entry = self.native.get_dirent_by_path(repo.id, path)
-            if entry is None:
-                self.remove(repo.id, path)
-                continue
-            actual = 'dir' if stat.S_ISDIR(entry.mode) else 'file'
-            if actual != kind or not (stat.S_ISDIR(entry.mode) or stat.S_ISREG(entry.mode)):
-                raise SearchUnavailable('native tag target changed kind')
-            documents.append(self.upsert(repo, path, entry, {path: [None, labels[path]]}))
+        for row in rows:
+            path = paths[row['id']]
+            if row['name'] != posixpath.basename(path):
+                raise SearchUnavailable('tag document mismatch')
+            tags = labels[path]
+            if row.get('tags') != tags:
+                documents.append(dict(id=row['id'], tags=tags, number_grams=number_grams(row['name'], tags)))
         self.publish(documents)
         return str(page[-1][0])
 
@@ -236,101 +219,215 @@ class Indexer:
                 return None
         raise SearchUnavailable('bootstrap commit budget exceeded')
 
-    def reconcile(self, repo, saved, bootstrap_before):
-        saved = saved or {}
-        old_head = saved.get('head') or self.baseline(repo, bootstrap_before)
-        if old_head is None:
-            self.scan(repo, '/')
-            cursor = ''
+    def plan(self, repo, old):
+        target = repo.head_cmmt_id
+        changes = self.native.diff_commits(repo.id, old, target, 1)
+        if changes is None:
+            raise SearchUnavailable('native commit diff unavailable')
+        if len(changes) > 10000:
+            # Try one smaller interval on the actual first-parent chain. Recent
+            # history can include other branches; never infer ancestry by time.
+            commits = self.native.get_commit_list(repo.id, 0, 200) or []
+            parents = {c.id: c.parent_id for c in commits}
+            chain, tip = [], target
+            while tip != old and tip in parents and tip not in chain:
+                chain.append(tip)
+                tip = parents[tip]
+            if tip == old and len(chain) > 1:
+                target = chain[len(chain) // 2]
+                changes = self.native.diff_commits(repo.id, old, target, 1)
+                if changes is None:
+                    raise SearchUnavailable('native commit diff unavailable')
+        if len(changes) > 10000:
+            # Keep the existing index online. Reconcile only this library,
+            # publishing the target before pruning obsolete source paths.
+            return dict(head=target, pending=[dict(path='/', offset=0)], prune_from=old)
+        deletes, parents = set(), {}
+        for change in changes:
+            path = normalize_path('/' + change.name)
+            if change.status in ('del', 'deldir', 'mov'):
+                deletes.add(path)
+            if change.status == 'mov':
+                path = normalize_path('/' + change.new_name)
+            elif change.status not in ('add', 'mod', 'newdir'):
+                if change.status in ('del', 'deldir'):
+                    continue
+                raise SearchUnavailable('unsupported native diff')
+            parent, name = posixpath.split(path)
+            parents.setdefault(parent, set()).add(name)
+        return dict(head=target, deletes=sorted(deletes),
+                    pending=[dict(path=p, offset=0, names=sorted(names))
+                             for p, names in sorted(parents.items())])
+
+
+class FileSlice(Indexer):
+    """A file slice emits at most one ordered write; poll it on a later turn."""
+    uid = None
+
+    def acknowledge(self, task):
+        uid = task.get('taskUid') if isinstance(task, dict) else None
+        if type(uid) is not int or uid < 0 or self.uid is not None:
+            raise SearchUnavailable('invalid file slice task')
+        self.uid = uid
+
+
+def file_turn(indexer, repo, saved, bootstrap_before, persist):
+    waiting = saved.get('waiting')
+    if waiting:
+        uid = waiting['uid']
+        try:
+            result = indexer.client.call('GET', '/tasks/' + str(uid))
+        except SearchUnavailable as error:
+            if isinstance(error.__cause__, HTTPError) and error.__cause__.code == 404:
+                del saved['waiting']  # Task history expired; replay the pinned page.
+            raise
+        if result.get('uid') != uid or result.get('indexUid') != indexer.client.index_path.rsplit('/', 1)[-1]:
+            raise SearchUnavailable('index task mismatch')
+        if result.get('status') in ('enqueued', 'processing'):
+            return
+        if result.get('status') != 'succeeded':
+            if result.get('status') in ('failed', 'canceled'):
+                del saved['waiting']  # Retry the same pinned page.
+            raise SearchUnavailable('index task not confirmed')
+        saved.update(saved.pop('waiting')['after'])
+        if saved.get('completed'):
+            del saved[saved.pop('completed')]
+        return
+    saved.setdefault('tag_cursor', '')
+    if not saved.get('head') and 'initial' not in saved:
+        old = indexer.baseline(repo, bootstrap_before)
+        if old:
+            saved['head'] = old
         else:
-            if old_head != repo.head_cmmt_id:
-                diffs = self.native.diff_commits(repo.id, old_head, repo.head_cmmt_id, 1)
-                if diffs is None or len(diffs) > 10000:
-                    raise SearchUnavailable('native commit diff unavailable or over budget')
-                for diff in diffs:
-                    path = normalize_path('/' + diff.name)
-                    if diff.status in ('del', 'deldir', 'mov'):
-                        self.remove(repo.id, path)
-                    if diff.status == 'mov':
-                        self.refresh(repo, normalize_path('/' + diff.new_name))
-                    elif diff.status in ('add', 'mod', 'newdir'):
-                        self.refresh(repo, path)
-                    elif diff.status not in ('del', 'deldir'):
-                        raise SearchUnavailable('unsupported native diff')
-            # Tag mutations do not necessarily produce native commits.
-            # The cursor only advances after Meilisearch acknowledges the page.
-            cursor = self.sweep(repo, saved.get('tag_cursor', ''))
-        current = self.native.get_repo(repo.id)
-        if current is None or current.head_cmmt_id != repo.head_cmmt_id:
-            raise SearchUnavailable('native head changed; tag cursor stays unchanged')
-        return dict(head=repo.head_cmmt_id, tag_cursor=cursor)
+            saved['initial'] = dict(head=repo.head_cmmt_id, pending=[dict(path='/', offset=0)])
+    key = 'initial' if 'initial' in saved else 'delta'
+    if key not in saved:
+        saved[key] = indexer.plan(repo, saved['head'])
+    persist()  # If submission succeeds before uid persistence, replay this exact page.
+    progress = copy.deepcopy(saved[key])
+    after = {key: progress}
+    if progress.get('deletes'):
+        indexer.remove(repo.id, progress['deletes'].pop())
+    elif indexer.scan_slice(repo, progress, 1):
+        if 'prune_from' in progress:
+            after = {key: dict(head=progress['prune_from'], prune_against=progress['head'],
+                               pending=[dict(path='/', offset=0)])}
+        else:
+            after = dict(head=progress.get('prune_against', progress['head']), completed=key)
+    if indexer.uid is not None:
+        saved['waiting'] = dict(uid=indexer.uid, after=after)
+    else:
+        saved.update(after)
+        if saved.get('completed'):
+            del saved[saved.pop('completed')]
 
 
-def tick(client, native, checkpoint, bootstrap_before=0, pages_per_repo=10):
-    """One bounded pass across repos, with a durable initial-scan cursor.
-
-    Existing libraries retain the commit-diff/tag-sweep mechanism. New large
-    libraries get at most pages_per_repo directory windows per round, resuming
-    at the exact pinned commit even after a worker restart.
-    """
+def tick(client, native, checkpoint, bootstrap_before=0, catalog=None, interval=60):
+    """Discover all native heads before spending a bounded turn on file work."""
     from django.db import close_old_connections
     close_old_connections()
-    if type(pages_per_repo) is not int or not 1 <= pages_per_repo <= 100:
-        raise SearchUnavailable('invalid indexing page budget')
     path = Path(checkpoint)
     state = json.loads(path.read_text()) if path.exists() else {}
-    if not isinstance(state, dict):
-        raise SearchUnavailable('invalid search checkpoint')
-    indexer, offset, present = Indexer(client, native), 0, set()
-
+    indexer, offset, present, eligible = Indexer(client, native), 0, set(), {}
     def persist():
         temporary = path.with_suffix('.tmp')
         temporary.write_text(json.dumps(state, ensure_ascii=False))
         temporary.replace(path)
 
-    while True:
-        repos = native.get_repo_list(offset, 100)
-        if repos is None:
-            raise SearchUnavailable('native library list unavailable')
-        for repo in repos:
-            present.add(repo.id)
-            if repo.is_virtual or repo.encrypted:
-                continue
-            try:
-                saved = state.get(repo.id)
-                if saved is not None and not isinstance(saved, dict):
-                    raise SearchUnavailable('invalid per-library index checkpoint')
-                if not saved or (not saved.get('head') and 'initial' not in saved):
-                    old_head = indexer.baseline(repo, bootstrap_before)
-                    if old_head is None:
-                        saved = {'initial': {'head': repo.head_cmmt_id,
-                                             'pending': [{'path': '/', 'offset': 0}]}}
-                        state[repo.id] = saved
-                        persist()  # Must survive a crash before the first page.
-                    else:
-                        saved = {'head': old_head, 'tag_cursor': ''}
-                if 'initial' in saved:
-                    initial = saved['initial']
-                    complete = indexer.scan_slice(repo, initial, pages_per_repo)
-                    if complete:
-                        # The scan used this fixed historic commit. If HEAD
-                        # advanced during it, next tick catches up by diff.
-                        state[repo.id] = dict(head=initial['head'], tag_cursor='')
-                    persist()
-                    continue
-                state[repo.id] = indexer.reconcile(repo, saved, bootstrap_before)
-                persist()
-            except Exception:
-                logger.exception('Search index catch-up failed for library %s; checkpoint retained', repo.id)
-        offset += len(repos)
-        if len(repos) < 100:
-            break
-    # Only a complete native library enumeration can certify deletion.
-    for repo_id in state.keys() - present:
-        indexer.remove(repo_id, '/')
-        del state[repo_id]
-    persist()
+    if catalog is None:
+        catalog = {}
+    if time.monotonic() >= catalog.get('expires', 0):
+        while True:
+            repos = native.get_repo_list(offset, 100)
+            if repos is None:
+                raise SearchUnavailable('native library list unavailable')
+            for repo in repos:
+                present.add(repo.id)
+                if not repo.is_virtual and not repo.encrypted:
+                    eligible[repo.id] = repo
+            offset += len(repos)
+            if len(repos) < 100:
+                break
 
+        catalog.update(present=present, eligible=eligible, expires=time.monotonic() + interval)
+    else:
+        present, eligible = catalog['present'], catalog['eligible']
+
+    now = time.time()
+    retired = state.keys() - present
+    failed = 0
+    # Isolate stale-library cleanup failures from active file indexing.
+    for rid in sorted(retired, key=lambda key: state[key].get('served', 0)):
+        if state[rid].get('retry_after', 0) > now:
+            continue
+        try:
+            indexer.remove(rid, '/')
+            del state[rid]
+        except Exception:
+            state[rid].update(served=now, retry_after=now + 60)
+            failed += 1
+            logger.exception('Retired index cleanup failed for %s', rid)
+        persist()
+        break
+
+    def dirty(repo):
+        saved = state.get(repo.id, {})
+        return ('waiting' in saved or 'initial' in saved or 'delta' in saved or
+                saved.get('head') != repo.head_cmmt_id)
+
+    work = sorted((r for r in eligible.values() if dirty(r)),
+                  key=lambda r: state.get(r.id, {}).get('served', 0))
+    inflight = sum(1 for rid in eligible if state.get(rid, {}).get('waiting'))
+    deadline = time.monotonic() + 2
+    for repo in work:
+        saved = state.setdefault(repo.id, {})
+        if saved.get('retry_after', 0) > now:
+            continue
+        saved.setdefault('dirty_since', now)
+        try:
+            if 'waiting' not in saved and inflight >= 8:
+                continue
+            before = 'waiting' in saved
+            file_turn(FileSlice(client, native), repo, saved, bootstrap_before, persist)
+            inflight += int('waiting' in saved) - int(before)
+            saved.pop('retry_after', None)
+            if not dirty(repo):
+                saved.pop('dirty_since', None)
+        except Exception:
+            failed += 1
+            saved['retry_after'] = now + 60
+            logger.exception('File index catch-up failed for %s', repo.id)
+        saved['served'] = time.time()
+        persist()
+        if time.monotonic() >= deadline:
+            break
+
+    # One tag page per pass. Never mix a live sweep with a pinned file delta.
+    idle = [r for r in eligible.values() if state.get(r.id, {}).get('head')
+            and not {'initial', 'delta', 'waiting'}.intersection(state[r.id])
+            and state[r.id].get('retry_after', 0) <= now]
+    if idle and inflight < 8:
+        repo = min(idle, key=lambda r: state[r.id].get('tag_served', 0))
+        saved = state[repo.id]
+        try:
+            tags = FileSlice(client, native)
+            cursor = tags.sweep(repo, saved.get('tag_cursor', ''))
+            if tags.uid is None:
+                saved['tag_cursor'] = cursor
+            else:
+                saved['waiting'] = dict(uid=tags.uid, after=dict(tag_cursor=cursor))
+        except Exception:
+            failed += 1
+            logger.exception('Tag index sweep failed for %s', repo.id)
+        saved['tag_served'] = time.time()
+        persist()
+    backlog = sum(dirty(r) for r in eligible.values())
+    retrying = sum(s.get('retry_after', 0) > now for s in state.values())
+    oldest = max((now - s['dirty_since'] for s in state.values() if 'dirty_since' in s), default=0)
+    logger.info('CF_SEARCH_INDEX status=%s backlog=%d failures=%d retrying=%d oldest_observed_s=%d',
+                'PARTIAL' if failed or retrying else 'OK', backlog, failed, retrying, max(0, oldest))
+    return any(dirty(r) and state.get(r.id, {}).get('retry_after', 0) <= now
+               for r in eligible.values())
 
 
 def backfill_number_search(client):
@@ -378,18 +475,20 @@ def main():
         if args.backfill_number_search:
             backfill_number_search(configured_client())
             return
+        catalog = {}
         while True:
             started = time.monotonic()
             try:
-                tick(configured_client(), seafile_api, args.checkpoint,
-                     args.bootstrap_before, pages_per_repo=10)
-                logger.info('CF_SEARCH_INDEX status=OK duration_ms=%d',
+                backlog = tick(configured_client(), seafile_api, args.checkpoint,
+                               args.bootstrap_before, catalog, interval)
+                logger.info('CF_SEARCH_INDEX duration_ms=%d',
                             int((time.monotonic() - started) * 1000))
             except Exception:
+                backlog = False
                 logger.exception('CF_SEARCH_INDEX status=FAILED; file services remain independent')
             if args.once:
                 break
-            time.sleep(interval)
+            time.sleep(1 if backlog else interval)
 
 
 if __name__ == '__main__':
