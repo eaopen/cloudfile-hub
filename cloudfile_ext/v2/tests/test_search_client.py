@@ -85,48 +85,22 @@ class CatchupTests(unittest.TestCase):
             with self.assertRaises(SearchUnavailable):
                 confirm(client, {'taskUid': 1})
 
-    def test_new_library_scans_without_deleting_existing_index(self):
-        client, native = Mock(), Mock()
+    def test_move_plan_removes_before_refreshing_fixed_target(self):
         repo = SimpleNamespace(id=RID, head_cmmt_id='new')
-        native.get_repo.return_value = repo
-        indexer = Indexer(client, native)
-        indexer.baseline = Mock(return_value=None)
-        indexer.scan = Mock()
-        indexer.remove = Mock()
-        saved = indexer.reconcile(repo, None, 0)
-        indexer.scan.assert_called_once_with(repo, '/')
-        self.assertEqual(saved['tag_cursor'], '')
-        indexer.remove.assert_not_called()
-        self.assertEqual(saved['head'], 'new')
-
-    def test_move_deletes_old_subtree_and_refreshes_new_path(self):
-        client, native = Mock(), Mock()
-        repo = SimpleNamespace(id=RID, head_cmmt_id='new')
-        native.get_repo.return_value = repo
-        native.diff_commits.return_value = [SimpleNamespace(status='mov', name='A', new_name='B')]
-        indexer = Indexer(client, native)
-        indexer.remove, indexer.refresh = Mock(), Mock()
-        indexer.sweep = Mock(return_value='cursor2')
-        saved = indexer.reconcile(repo, {'head': 'old', 'tag_cursor': 'cursor1'}, 0)
-        indexer.remove.assert_called_once_with(RID, '/A')
-        indexer.refresh.assert_called_once_with(repo, '/B')
-        indexer.sweep.assert_called_once_with(repo, 'cursor1')
-        self.assertEqual(saved['tag_cursor'], 'cursor2')
-
-    def test_changed_head_does_not_acknowledge_checkpoint(self):
         native = Mock()
-        native.diff_commits.return_value = []
-        native.get_repo.return_value = SimpleNamespace(head_cmmt_id='changed')
-        indexer = Indexer(Mock(), native)
-        indexer.sweep = Mock(return_value='advanced')
-        with self.assertRaises(SearchUnavailable):
-            indexer.reconcile(SimpleNamespace(id=RID, head_cmmt_id='new'), {'head': 'old'}, 0)
+        native.diff_commits.return_value = [SimpleNamespace(status='mov', name='A', new_name='B')]
+        plan = Indexer(Mock(), native).plan(repo, 'old')
+        native.diff_commits.assert_called_once_with(RID, 'old', 'new', 1)
+        self.assertEqual(plan, dict(head='new', deletes=['/A'],
+                                   pending=[dict(path='/', offset=0, names=['B'])]))
 
     def test_tag_sweep_keyset_is_bounded_and_resumable(self):
         repo = SimpleNamespace(id=RID, head_cmmt_id='latest')
         native = Mock()
         native.get_dirent_by_path.return_value = SimpleNamespace(mode=0o100644, size=1, mtime=2)
         indexer = Indexer(Mock(), native)
+        indexer.client.index_path = '/indexes/cloudfile_files'
+        indexer.client.call.return_value = {'results': [dict(id=doc_id(RID, '/folder/a.txt'), name='a.txt', tags=[])]}
         indexer.publish = Mock()
         row = ('f' * 32, '/folder', 'a.txt', False)
         fake = ModuleType('seahub.tags.models')

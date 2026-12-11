@@ -74,23 +74,63 @@ class InitialIndexTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.dict(
                 sys.modules, {'django': django, 'django.db': db}):
             checkpoint = str(Path(directory) / "index.json")
-            tick(self.client, self.native, checkpoint, pages_per_repo=1)
+            tick(self.client, self.native, checkpoint)
             saved = json.loads(Path(checkpoint).read_text())
             self.assertEqual(saved[RID]['initial']['pending'],
                              [{"path": "/", "offset": 200}])
 
             self.repo.head_cmmt_id = HEAD_B
-            tick(self.client, self.native, checkpoint, pages_per_repo=1)
+            tick(self.client, self.native, checkpoint)
             saved = json.loads(Path(checkpoint).read_text())
             self.assertEqual(saved[RID]['head'], HEAD_A)
             self.assertNotIn('initial', saved[RID])
             self.assertEqual({head for _, head, *_ in self.calls}, {HEAD_A})
 
             with patch.object(Indexer, "sweep", return_value=""):
-                tick(self.client, self.native, checkpoint, pages_per_repo=1)
+                tick(self.client, self.native, checkpoint)
             saved = json.loads(Path(checkpoint).read_text())
             self.assertEqual(saved[RID]['head'], HEAD_B)
             self.native.diff_commits.assert_called_with(RID, HEAD_A, HEAD_B, 1)
+
+
+    def test_incremental_restart_advances_pinned_head_while_live_head_changes(self):
+        self.repo.head_cmmt_id = HEAD_B
+        self.native.diff_commits.return_value = [
+            SimpleNamespace(status='add', name='final.txt')]
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                sys.modules, {'django.db': SimpleNamespace(close_old_connections=lambda: None)}):
+            checkpoint = Path(directory) / "index.json"
+            checkpoint.write_text(json.dumps({RID: {'head': HEAD_A}}))
+            self.assertTrue(tick(self.client, self.native, checkpoint))
+            self.repo.head_cmmt_id = 'c' * 40
+            self.assertTrue(tick(self.client, self.native, checkpoint))
+            saved = json.loads(checkpoint.read_text())[RID]
+            self.assertEqual(saved['head'], HEAD_B)
+            self.assertNotIn('delta', saved)
+            self.assertEqual([c[1] for c in self.calls], [HEAD_B, HEAD_B])
+            self.assertEqual([doc['name'] for call in self.publish_mock.call_args_list
+                              for doc in call.args[0]], ['final.txt'])
+            self.native.get_dirent_by_path.assert_not_called()
+
+
+    def test_pending_task_does_not_block_another_library_or_repeat_discovery(self):
+        second = SimpleNamespace(id='second', head_cmmt_id=HEAD_B, encrypted=False, is_virtual=False)
+        self.native.get_repo_list.return_value = [self.repo, second]
+        self.native.get_repo_list.side_effect = None
+        self.client.call.return_value = dict(uid=3, indexUid='cloudfile_files', status='processing')
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                sys.modules, {'django.db': SimpleNamespace(close_old_connections=lambda: None)}), patch.object(
+                    Indexer, 'sweep', return_value=''):
+            path = Path(directory) / 'index.json'
+            path.write_text(json.dumps({RID: dict(head=HEAD_A, waiting=dict(uid=3, after={})),
+                                        'second': dict(head=HEAD_A)}))
+            catalog = {}
+            for _ in range(2):
+                tick(self.client, self.native, path, catalog=catalog)
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved['second']['head'], HEAD_B)
+            self.assertEqual(saved[RID]['waiting']['uid'], 3)
+            self.native.get_repo_list.assert_called_once_with(0, 100)
 
 
 class WorkerRegistrationSourceTests(unittest.TestCase):
@@ -108,7 +148,7 @@ class WorkerRegistrationSourceTests(unittest.TestCase):
     def test_v2_search_stays_independent(self):
         source = (Path(__file__).resolve().parents[1] / 'search/worker.py').read_text()
         self.assertIn('def scan_slice(', source)
-        self.assertIn('time.sleep(interval)', source)
+        self.assertIn('time.sleep(1 if backlog else interval)', source)
 
 
 if __name__ == '__main__':

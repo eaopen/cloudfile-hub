@@ -34,11 +34,11 @@ jobs:
         with:
           python-version: "3.12"
       - name: Verify isolated search core
-        run: python -m unittest cloudfile_ext.v2.tests.test_search cloudfile_ext.v2.tests.test_search_client -v
+        run: python -m unittest cloudfile_ext.v2.tests.test_search cloudfile_ext.v2.tests.test_search_client cloudfile_ext.v2.tests.test_search_worker_schedule_pure -v
       - name: Verify drawing-number backfill and search
         env:
           CF_TEST_MEILI_URL: http://127.0.0.1:7700
-        run: python -m unittest cloudfile_ext.v2.tests.test_drawing_search -v
+        run: python -m unittest cloudfile_ext.v2.tests.test_drawing_search cloudfile_ext.v2.tests.test_search_worker_replay -v
       - name: Reject new extension SQL tables
         run: |
           python - <<'PY'
