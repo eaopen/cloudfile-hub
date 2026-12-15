@@ -245,12 +245,22 @@ class Indexer:
         deletes, parents = set(), {}
         for change in changes:
             path = normalize_path('/' + change.name)
-            if change.status in ('del', 'deldir', 'mov'):
+            status = change.status
+            # Older CE RPCs omit the directory-rename status. Verify both snapshots
+            # before treating an unknown diff as a destructive subtree move.
+            if status is None and getattr(change, 'new_name', None):
+                dest = normalize_path('/' + change.new_name)
+                lookup = self.native.get_dir_id_by_commit_and_path
+                if path != dest and '/' not in (path, dest):
+                    source = lookup(repo.id, old, path)
+                    if source and source == lookup(repo.id, target, dest):
+                        status = 'mov'
+            if status in ('del', 'deldir', 'mov'):
                 deletes.add(path)
-            if change.status == 'mov':
+            if status == 'mov':
                 path = normalize_path('/' + change.new_name)
-            elif change.status not in ('add', 'mod', 'newdir'):
-                if change.status in ('del', 'deldir'):
+            elif status not in ('add', 'mod', 'newdir'):
+                if status in ('del', 'deldir'):
                     continue
                 raise SearchUnavailable('unsupported native diff')
             parent, name = posixpath.split(path)

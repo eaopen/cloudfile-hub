@@ -32,6 +32,20 @@ class ReplayTests(unittest.TestCase):
     def result(self, uid, status):
         self.client.call.return_value = dict(uid=uid, status=status, indexUid='files')
 
+    def test_legacy_directory_move_requires_matching_snapshots(self):
+        self.native.diff_commits.return_value = [
+            NS(status=None, name='old', new_name='new'), NS(status='newdir', name='other')]
+        lookup = self.native.get_dir_id_by_commit_and_path
+        lookup.side_effect = ['tree', 'tree', 'tree', 'different', None]
+        worker = FileSlice(self.client, self.native)
+        plan = worker.plan(self.repo, A)
+        self.assertEqual(plan['deletes'], ['/old'])
+        self.assertEqual(plan['pending'], [dict(path='/', offset=0, names=['new', 'other'])])
+        for _ in range(2):
+            with self.assertRaises(SearchUnavailable):
+                worker.plan(self.repo, A)
+        self.client.call.assert_not_called()
+
     def test_move_crashes_before_uid_save_and_after_ack(self):
         self.client.call.return_value = {'taskUid': 1}
         persisted = {}
