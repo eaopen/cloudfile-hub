@@ -8,8 +8,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from django.conf import settings
+from rest_framework.authentication import SessionAuthentication
 from rest_framework.test import APIRequestFactory, force_authenticate
 
+from cloudfile_ext.v2.upload_session import UploadBatch
 from cloudfile_ext.v2.acl_http import EffectivePermission
 from cloudfile_ext.v2.acl_policy import Principal, Rule
 from cloudfile_ext.v2.acl_runtime import Authority
@@ -44,6 +47,42 @@ class EffectiveContractTests(unittest.TestCase):
             result = EffectivePermission.as_view()(raw)
         self.assertEqual(result.get('Cache-Control'), 'no-store')
         return result, factory
+
+    def upload(self, action='prepare', parent='/writable', csrf=True):
+        token = 'a' * 32
+        raw = APIRequestFactory(enforce_csrf_checks=True).post(
+            '/api/v2.1/cloudfile/repos/%s/upload-batch/' % RID,
+            dict(action=action, parent_dir=parent, names=['x', 'y']), format='json',
+            **({'HTTP_X_CSRFTOKEN': token} if csrf else {}))
+        raw.user = SimpleNamespace(username=USERNAME, is_authenticated=True, is_active=True)
+        raw.COOKIES[settings.CSRF_COOKIE_NAME] = token
+        authority = Authority(USERNAME, principal=self.principal, rules=self.rules, api=self.api)
+        self.api.get_dir_id_by_path.return_value = 'd' * 40
+        self.api.list_dir_by_dir_id.return_value = []
+        with patch('cloudfile_ext.v2.upload_session.Authority', return_value=authority), patch.dict(
+                'sys.modules', {'seahub.utils': SimpleNamespace(gen_file_upload_url=lambda t, op: op + '/' + t)}):
+            return UploadBatch.as_view(authentication_classes=(SessionAuthentication,))(raw, repo_id=RID)
+
+    def test_batch_session_binds_ticket_and_does_not_mint_on_verification(self):
+        self.api.get_upload_tmp_file_offset.side_effect = [0, 15]
+        self.api.get_scoped_upload_token.return_value = 'ticket'
+        result = self.upload()
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result['Cache-Control'], 'no-store')
+        self.assertEqual(result.data['upload_url'], 'upload-api/ticket')
+        self.assertEqual([i['uploadedBytes'] for i in result.data['items']], [0, 15])
+        verified = self.upload('verify')
+        self.assertEqual(verified.status_code, 200)
+        self.assertNotIn('upload_url', verified.data)
+        self.api.get_scoped_upload_token.assert_called_once_with(RID, '/writable', USERNAME)
+
+    def test_batch_denies_bad_csrf_readonly_paths_and_offset_outages(self):
+        self.assertEqual(self.upload(csrf=False).status_code, 403)
+        self.assertEqual(self.upload(parent='/sibling').status_code, 403)
+        self.api.get_upload_tmp_file_offset.assert_not_called()
+        self.api.get_upload_tmp_file_offset.return_value = None
+        self.assertEqual(self.upload().status_code, 503)
+        self.api.get_scoped_upload_token.assert_not_called()
 
     def test_library_read_does_not_cap_explicit_child_write(self):
         result, factory = self.request('/writable/new-folder')
