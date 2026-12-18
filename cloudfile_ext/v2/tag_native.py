@@ -4,6 +4,7 @@ No new models, metadata server, caches or feature toggles. The current user
 and target native object are checked before revealing or mutating tag bindings.
 """
 import stat
+import re
 
 from .acl_policy import canonical_path
 from .acl_runtime import Authority
@@ -41,14 +42,20 @@ def require_repo_tag(repo_id, repo_tag):
     return repo_tag
 
 
+# Unicode 17 Emoji intersected with Extended_Pictographic, and Emoji_Modifier_Base.
+_PICTOGRAPH = "[©®‼⁉™ℹ↔-↙↩-↪⌚-⌛⌨⏏⏩-⏳⏸-⏺Ⓜ▪-▫▶◀◻-◾☀-☄☎☑☔-☕☘☝☠☢-☣☦☪☮-☯☸-☺♀♂♈-♓♟-♠♣♥-♦♨♻♾-♿⚒-⚗⚙⚛-⚜⚠-⚡⚧⚪-⚫⚰-⚱⚽-⚾⛄-⛅⛈⛎-⛏⛑⛓-⛔⛩-⛪⛰-⛵⛷-⛺⛽✂✅✈-✍✏✒✔✖✝✡✨✳-✴❄❇❌❎❓-❕❗❣-❤➕-➗➡➰➿⤴-⤵⬅-⬇⬛-⬜⭐⭕〰〽㊗㊙🀄🃏🅰-🅱🅾-🅿🆎🆑-🆚🈁-🈂🈚🈯🈲-🈺🉐-🉑🌀-🌡🌤-🎓🎖-🎗🎙-🎛🎞-🏰🏳-🏵🏷-🏺🐀-📽📿-🔽🕉-🕎🕐-🕧🕯-🕰🕳-🕺🖇🖊-🖍🖐🖕-🖖🖤-🖥🖨🖱-🖲🖼🗂-🗄🗑-🗓🗜-🗞🗡🗣🗨🗯🗳🗺-🙏🚀-🛅🛋-🛒🛕-🛘🛜-🛥🛩🛫-🛬🛰🛳-🛼🟠-🟫🟰🤌-🤺🤼-🥅🥇-🧿🩰-🩼🪀-🪊🪎-🫆🫈🫍-🫜🫟-🫪🫯-🫸]"
+_MODIFIER_BASE = "[☝⛹✊-✍🎅🏂-🏄🏇🏊-🏌👂-👃👆-👐👦-👸👼💁-💃💅-💇💏💑💪🕴-🕵🕺🖐🖕-🖖🙅-🙇🙋-🙏🚣🚴-🚶🛀🛌🤌🤏🤘-🤟🤦🤰-🤹🤼-🤾🥷🦵-🦶🦸-🦹🦻🧍-🧏🧑-🧝🫃-🫅🫰-🫸]"
+_ICON = rf"(?:{_MODIFIER_BASE}\ufe0f?[🏻-🏿]|{_PICTOGRAPH}\ufe0f?)"
+_USER_TAG = re.compile(rf"(?:[0-9#*]\ufe0f?\u20e3|[🇦-🇿]{{2}}|[.\w-]|{_ICON}(?:\u200d{_ICON})*)+")
+
+
 def user_tag_names(names):
     """Keep the existing comma-separated user-label contract, never SYS_."""
-    import re
     if not isinstance(names, str):
         raise ValueError('invalid user tag names')
     values = [part.strip() for part in names.split(',')] if names.strip() else []
     if len(values) > 128 or any(
-            not value or len(value) > 255 or not re.fullmatch(r'[.\w-]+', value, re.U)
+            not value or len(value) > 255 or not _USER_TAG.fullmatch(value)
             for value in values):
         raise ValueError('invalid native user tag names')
     for value in values:
@@ -67,10 +74,20 @@ def read_resource_tags(repo_id, path, is_dir):
                  read_only=row['source'] == 'legacy') for row in rows]
 
 
-def _definition(repo_id, name):
+def _definition(repo_id, name, *, create=True):
     from seahub.repo_tags.models import RepoTags
-    tag = RepoTags.objects.get_repo_tag_by_name(repo_id, name)
-    return tag if tag is not None else RepoTags.objects.create_repo_tag(repo_id, name, '#6B7280')
+    if re.fullmatch(r'[.\w-]+', name):
+        tag = RepoTags.objects.get_repo_tag_by_name(repo_id, name)
+        if tag is not None or not create:
+            return tag
+        return RepoTags.objects.create_repo_tag(repo_id, name, '#6B7280')
+
+    # MySQL collations can ignore joiners and variation selectors.
+    for tag in RepoTags.objects.filter(repo_id=repo_id, name=name):
+        if tag.name == name:
+            return tag
+    if create:
+        return RepoTags.objects.create(repo_id=repo_id, name=name, color='#6B7280')
 
 
 def write_resource_tags(repo_id, path, is_dir, names, *, replace=False):
@@ -103,12 +120,11 @@ def delete_resource_user_tag(repo_id, path, is_dir, name):
     import posixpath
     from django.db import transaction
     from seahub.tags.models import FileUUIDMap
-    from seahub.repo_tags.models import RepoTags
     from seahub.file_tags.models import FileTags
     with transaction.atomic():
         parent, filename = posixpath.split(path)
         mapping = FileUUIDMap.objects.get_fileuuidmap_by_path(repo_id, parent, filename, is_dir)
-        definition = RepoTags.objects.get_repo_tag_by_name(repo_id, name)
+        definition = _definition(repo_id, name, create=False)
         if mapping is None or definition is None:
             return False
         return bool(FileTags.objects.filter(file_uuid=mapping, repo_tag=definition).delete()[0])

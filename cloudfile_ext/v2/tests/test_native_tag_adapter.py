@@ -125,3 +125,25 @@ class NativeTagWriteTests(TestCase):
                                repo_id=RID, name='old')
         self.assertEqual(response.status_code, 409)
         delete.assert_not_called()
+
+    def test_user_emoji_preserve_whole_sequences_and_reject_stray_controls(self):
+        labels = ['🔒', '📌设计', '已确认✅', '👍🏻', '👨‍💻', '❤️', '🇨🇳', '1️⃣']
+        self.assertEqual(user_tag_names(','.join(labels)), labels)
+        for invalid in ['A\ufe0f', '👨\u200d', '🏻', 'bad tag', '🔒/a']:
+            with self.assertRaises(ValueError):
+                user_tag_names(invalid)
+        with self.assertRaises(PermissionError):
+            user_tag_names('sys_🔒')
+
+    def test_collation_equivalent_emoji_never_select_the_wrong_binding(self):
+        from cloudfile_ext.v2.tag_native import _definition
+        other = SimpleNamespace(name='👨💻')
+        expected = SimpleNamespace(name='👨‍💻')
+        with patch('seahub.repo_tags.models.RepoTags.objects.filter', return_value=[other]) as rows, \
+             patch('seahub.repo_tags.models.RepoTags.objects.create', return_value=expected) as create:
+            self.assertIsNone(_definition(RID, expected.name, create=False))
+            create.assert_not_called()
+            self.assertIs(_definition(RID, expected.name), expected)
+            rows.return_value = [other, expected]
+            self.assertIs(_definition(RID, expected.name, create=False), expected)
+            create.assert_called_once()
