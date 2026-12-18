@@ -82,7 +82,7 @@ from seahub.utils.file_types import IMAGE, SEADOC
 from seahub.utils.file_revisions import get_file_revisions_after_renamed
 from seahub.utils.devices import do_unlink_device
 from seahub.utils.repo import get_repo_owner, get_library_storages, \
-        get_locked_files_by_dir, get_related_users_by_repo, \
+        preflight_dirents, get_related_users_by_repo, \
         is_valid_repo_id_format, can_set_folder_perm_by_user, \
         add_encrypted_repo_secret_key_to_database, get_available_repo_perms, \
         parse_repo_perm
@@ -2642,19 +2642,10 @@ class OpDeleteView(APIView):
             return api_error(status.HTTP_404_NOT_FOUND, 'Library not found.')
 
         username = request.user.username
-        if check_folder_permission(request, repo_id, parent_dir) != 'rw':
-            return api_error(status.HTTP_403_FORBIDDEN,
-                             'You do not have permission to delete this file.')
-
-        allowed_file_names = []
-        locked_files = get_locked_files_by_dir(request, repo_id, parent_dir)
-        for file_name in file_names.split(':'):
-            if file_name not in list(locked_files.keys()):
-                # file is not locked
-                allowed_file_names.append(file_name)
-            elif locked_files[file_name] == username:
-                # file is locked by current user
-                allowed_file_names.append(file_name)
+        allowed_file_names, error = preflight_dirents(
+            request, repo_id, parent_dir, file_names.split(':'), delete=True, legacy=True)
+        if error is not None:
+            return error
 
         try:
             seafile_api.del_file(repo_id, parent_dir,
@@ -2711,31 +2702,14 @@ class OpMoveView(APIView):
             return api_error(status.HTTP_404_NOT_FOUND, error_msg)
 
         # permission check
-        if check_folder_permission(request, repo_id, parent_dir) != 'rw':
-            return api_error(status.HTTP_403_FORBIDDEN,
-                    'You do not have permission to move file in this folder.')
-
         if check_folder_permission(request, dst_repo, dst_dir) != 'rw':
             return api_error(status.HTTP_403_FORBIDDEN,
                     'You do not have permission to move file to destination folder.')
 
-        allowed_obj_names = []
-        locked_files = get_locked_files_by_dir(request, repo_id, parent_dir)
-        for file_name in obj_names.split(':'):
-            if file_name not in list(locked_files.keys()):
-                # file is not locked
-                allowed_obj_names.append(file_name)
-            elif locked_files[file_name] == username:
-                # file is locked by current user
-                allowed_obj_names.append(file_name)
-
-        # check if all file/dir existes
-        obj_names = allowed_obj_names
-        dirents = seafile_api.list_dir_by_path(repo_id, parent_dir)
-        exist_obj_names = [dirent.obj_name for dirent in dirents]
-        if not set(obj_names).issubset(exist_obj_names):
-            return api_error(status.HTTP_400_BAD_REQUEST,
-                             'file_names invalid.')
+        obj_names, error = preflight_dirents(
+            request, repo_id, parent_dir, obj_names.split(':'), legacy=True)
+        if error is not None:
+            return error
 
         # only check quota when move file/dir between different user's repo
         if get_repo_owner(request, repo_id) != get_repo_owner(request, dst_repo):

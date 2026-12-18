@@ -37,7 +37,7 @@ from seahub.utils import is_org_context, send_perm_audit_msg, \
         get_file_type_and_ext, is_valid_dirent_name
 
 from seahub.utils.repo import get_repo_owner, get_available_repo_perms, \
-        parse_repo_perm, get_locked_files_by_dir, get_sub_folder_permission_by_dir
+        parse_repo_perm, preflight_dirents
 
 from seahub.views import check_folder_permission
 from seahub.settings import MAX_PATH
@@ -1293,41 +1293,19 @@ class ReposAsyncBatchMoveItemView(APIView):
             return api_error(status.HTTP_404_NOT_FOUND, error_msg)
 
         # permission check
-        # 1. User must has `rw` or `modify` permission for src parent dir.
-        if parse_repo_perm(check_folder_permission(request, src_repo_id, src_parent_dir)).can_edit_on_web is False:
-            error_msg = 'Permission denied.'
-            return api_error(status.HTTP_403_FORBIDDEN, error_msg)
-
-        # 2. User must has `rw` or `modify` permission for dst parent dir.
         if parse_repo_perm(check_folder_permission(request, dst_repo_id, dst_parent_dir)).can_edit_on_web is False:
             error_msg = 'Permission denied.'
             return api_error(status.HTTP_403_FORBIDDEN, error_msg)
 
-        # 3. if dst repo is encrypted, should decrypt it first
+        # Check the encrypted destination before listing the source.
         username = request.user.username
         if dst_repo.encrypted and not seafile_api.is_password_set(dst_repo.id, username):
             result = {'lib_need_decrypt': True}
             return Response(result, status=status.HTTP_403_FORBIDDEN)
 
-        # check locked files
-        username = request.user.username
-        locked_files = get_locked_files_by_dir(request, src_repo_id, src_parent_dir)
-        for dirent in src_dirents:
-            # file is locked and lock owner is not current user
-            if dirent in list(locked_files.keys()) and \
-                    locked_files[dirent] != username:
-                error_msg = _('File %s is locked.') % dirent
-                return api_error(status.HTTP_403_FORBIDDEN, error_msg)
-
-        # check sub folder permission
-        folder_permission_dict = get_sub_folder_permission_by_dir(request,
-                                                                  src_repo_id,
-                                                                  src_parent_dir)
-        for dirent in src_dirents:
-            if dirent in list(folder_permission_dict.keys()) and \
-                    parse_repo_perm(folder_permission_dict[dirent]).can_edit_on_web is False:
-                error_msg = _("Can't move folder %s, please check its permission.") % dirent
-                return api_error(status.HTTP_403_FORBIDDEN, error_msg)
+        src_dirents, error = preflight_dirents(request, src_repo_id, src_parent_dir, src_dirents)
+        if error is not None:
+            return error
 
         dirents_map = {}
         dst_dirents = []
@@ -1561,35 +1539,14 @@ class ReposSyncBatchMoveItemView(APIView):
             return api_error(status.HTTP_404_NOT_FOUND, error_msg)
 
         # permission check
-        # 1. User must has `rw` or `modify` permission for src parent dir.
-        if parse_repo_perm(check_folder_permission(request, src_repo_id, src_parent_dir)).can_edit_on_web is False:
-            error_msg = 'Permission denied.'
-            return api_error(status.HTTP_403_FORBIDDEN, error_msg)
-
-        # 2. User must has `rw` or `modify` permission for dst parent dir.
         if parse_repo_perm(check_folder_permission(request, dst_repo_id, dst_parent_dir)).can_edit_on_web is False:
             error_msg = 'Permission denied.'
             return api_error(status.HTTP_403_FORBIDDEN, error_msg)
 
-        # check locked files
         username = request.user.username
-        locked_files = get_locked_files_by_dir(request, src_repo_id, src_parent_dir)
-        for dirent in src_dirents:
-            # file is locked and lock owner is not current user
-            if dirent in list(locked_files.keys()) and \
-                    locked_files[dirent] != username:
-                error_msg = _('File %s is locked.') % dirent
-                return api_error(status.HTTP_403_FORBIDDEN, error_msg)
-
-        # check sub folder permission
-        folder_permission_dict = get_sub_folder_permission_by_dir(request,
-                                                                  src_repo_id,
-                                                                  src_parent_dir)
-        for dirent in src_dirents:
-            if dirent in list(folder_permission_dict.keys()) and \
-                    parse_repo_perm(folder_permission_dict[dirent]).can_edit_on_web is False:
-                error_msg = _("Can't move folder %s, please check its permission.") % dirent
-                return api_error(status.HTTP_403_FORBIDDEN, error_msg)
+        src_dirents, error = preflight_dirents(request, src_repo_id, src_parent_dir, src_dirents)
+        if error is not None:
+            return error
 
         # 修改原因（2026-11-26）：移动同名也要支持副本风格。C 层的 move_file 没有
         # 请求上下文，只能保持原生 " (1)"；这里先在 Hub 侧算好目标名传给 move_file，
@@ -1679,29 +1636,10 @@ class ReposBatchDeleteItemView(APIView):
             error_msg = 'Folder %s not found.' % parent_dir
             return api_error(status.HTTP_404_NOT_FOUND, error_msg)
 
-        # permission check
-        # User must has `rw` permission for parent dir.
-        if parse_repo_perm(check_folder_permission(request, repo_id, parent_dir)).can_delete is False:
-            error_msg = 'Permission denied.'
-            return api_error(status.HTTP_403_FORBIDDEN, error_msg)
-
-        # check locked files
         username = request.user.username
-        locked_files = get_locked_files_by_dir(request, repo_id, parent_dir)
-        for dirent in dirents:
-            # file is locked and lock owner is not current user
-            if dirent in list(locked_files.keys()) and \
-                    locked_files[dirent] != username:
-                error_msg = _('File %s is locked.') % dirent
-                return api_error(status.HTTP_423_LOCKED, error_msg)
-
-        # check sub folder permission
-        folder_permission_dict = get_sub_folder_permission_by_dir(request, repo_id, parent_dir)
-        for dirent in dirents:
-            if dirent in list(folder_permission_dict.keys()) and \
-                    folder_permission_dict[dirent] not in ('rw', 'cloud-edit'):
-                error_msg = _("Can't delete folder %s, please check its permission.") % dirent
-                return api_error(status.HTTP_403_FORBIDDEN, error_msg)
+        dirents, error = preflight_dirents(request, repo_id, parent_dir, dirents, delete=True)
+        if error is not None:
+            return error
 
         # delete file
         result = {}
@@ -1765,25 +1703,20 @@ class RepoFoldersItemBatchDelete(APIView):
             return api_error(status.HTTP_403_FORBIDDEN, error_msg)
 
         username = request.user.username
+        if not isinstance(file_names, list):
+            return api_error(400, 'Invalid file names.')
         parent_dir_dirents_map = {}
-        
-        for file_path in file_names:
-            parent_dir = os.path.dirname(file_path)
-            basename = os.path.basename(file_path)
-            if not parent_dir_dirents_map.get(parent_dir, []):
-                parent_dir_dirents_map[parent_dir] = [basename,]
-            else:
-                parent_dir_dirents_map[parent_dir].append(basename)
-                
-        for parent_dir, dirents  in parent_dir_dirents_map.items():
-            locked_files = get_locked_files_by_dir(request, repo_id, parent_dir)
-            for dirent in dirents:
-                # file is locked and lock owner is not current user
-                if dirent in list(locked_files.keys()) and \
-                    locked_files[dirent] != request.user.username:
-                    error_msg = _('File %s is locked.') % dirent
-                    return api_error(status.HTTP_423_LOCKED, error_msg)
-                
+        for path in file_names:
+            if not isinstance(path, str) or not path.startswith('/') or '..' in path.split('/'):
+                return api_error(400, 'Invalid file path.')
+            parent, name = os.path.split(path)
+            parent_dir_dirents_map.setdefault(parent, []).append(name)
+
+        for parent, names in parent_dir_dirents_map.items():
+            _checked, error = preflight_dirents(request, repo_id, parent, names, delete=True)
+            if error is not None:
+                return error
+
         try:
             seafile_api.batch_del_files(repo_id, json.dumps(file_names), username)
         except Exception as e:

@@ -27,6 +27,10 @@ def mark_permission_unavailable(request):
     """
     try:
         setattr(request, PERMISSION_UNAVAILABLE_ATTR, True)
+        # DRF wraps the HttpRequest received by Django middleware.
+        underlying = getattr(request, '_request', None)
+        if underlying is not None:
+            setattr(underlying, PERMISSION_UNAVAILABLE_ATTR, True)
     except Exception:
         pass
 

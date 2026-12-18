@@ -1,11 +1,14 @@
 # Copyright (c) 2012-2016 Seafile Ltd.
 # -*- coding: utf-8 -*-
+import posixpath
 import stat
 import logging
 from collections import namedtuple
 
 from seahub.api2.endpoints.repo_archive import get_archive_storage_id
 import seaserv
+from pysearpc import SearpcError
+from django.utils.translation import gettext as _
 from seaserv import seafile_api, ccnet_api
 
 from seahub.constants import (
@@ -14,7 +17,7 @@ from seahub.constants import (
     REPO_STATUS_NORMAL, REPO_STATUS_READ_ONLY, CUSTOM_PERMISSION_PREFIX
 )
 from seahub.utils import EMPTY_SHA1, is_org_context, is_pro_version
-from seahub.api2.utils import to_python_boolean, is_wiki_repo
+from seahub.api2.utils import api_error, to_python_boolean, is_wiki_repo
 from seahub.group.utils import is_group_admin
 from seahub.repo_metadata.models import RepoMetadata
 from seahub.base.models import RepoSecretKey
@@ -251,55 +254,94 @@ def get_library_storages(request):
         # STORAGE_CLASS_MAPPING_POLICY == 'REPO_ID_MAPPING'
         return []
 
-def get_locked_files_by_dir(request, repo_id, folder_path):
-    """ Get locked files in a folder
+def _native_entries(request, repo_id, parent, *, authorized=False):
+    directory = seafile_api.get_dir_id_by_path(repo_id, parent)
+    if not directory:
+        raise SearpcError('Missing directory')
+    try:
+        return seafile_api.list_dir_with_perm(
+            repo_id, parent, directory, request.user.username, -1, -1)
+    except SearpcError as error:
+        # A directory grant can exist without native library membership.
+        if not authorized or str(error) != 'Access denied':
+            raise
+        return seafile_api.list_dir_by_path(repo_id, parent)
 
-    Returns:
-        A dict contains locked file name and locker owner.
 
-        locked_files = {
-            'file_name': 'lock_owner';
-            ...
-        }
-    """
+def get_locked_files_by_dir(request, repo_id, folder_path, *, entries=None):
+    if entries is None:
+        entries = _native_entries(request, repo_id, folder_path)
+    locked = {}
+    for entry in entries:
+        if getattr(entry, 'is_locked', None) not in (False, True):
+            raise SearpcError('Missing lock state')
+        if entry.is_locked:
+            if not getattr(entry, 'lock_owner', None):
+                raise SearpcError('Missing lock owner')
+            locked[entry.obj_name] = entry.lock_owner
+    return locked
 
-    username = request.user.username
 
-    # get lock files
-    dir_id = seafile_api.get_dir_id_by_path(repo_id, folder_path)
-    dirents = seafile_api.list_dir_with_perm(repo_id,
-            folder_path, dir_id, username, -1, -1)
+def get_sub_folder_permission_by_dir(request, repo_id, parent_dir, *, entries=None):
+    from seahub.views import check_folder_permission
+    if entries is None:
+        entries = _native_entries(request, repo_id, parent_dir)
+    return {entry.obj_name: check_folder_permission(
+        request, repo_id, posixpath.join(parent_dir, entry.obj_name))
+        for entry in entries if stat.S_ISDIR(entry.mode)}
 
-    locked_files = {}
-    for dirent in dirents:
-        if dirent.is_locked:
-            locked_files[dirent.obj_name] = dirent.lock_owner
 
-    return locked_files
+def preflight_dirents(request, repo_id, parent, names, *, delete=False, legacy=False):
+    """Check one source directory and return (allowed names, error response)."""
+    from seahub.views import check_folder_permission
+    if not isinstance(names, (list, tuple)) or not names or any(
+            not isinstance(n, str) or not n or n in ('.', '..') or '/' in n for n in names):
+        return None, api_error(400, 'Invalid directory entries.')
 
-def get_sub_folder_permission_by_dir(request, repo_id, parent_dir):
-    """ Get sub folder permission in a folder
+    permission = check_folder_permission(request, repo_id, parent)
+    if legacy:
+        allowed = permission == 'rw'
+    elif delete:
+        allowed = parse_repo_perm(permission).can_delete
+    else:
+        allowed = parse_repo_perm(permission).can_edit_on_web
+    if not allowed:
+        return None, api_error(403, 'Permission denied.')
 
-    Returns:
-        A dict contains folder name and permission.
+    selected = set(names)
+    try:
+        entries = _native_entries(request, repo_id, parent, authorized=True)
+        if entries is None:
+            return None, api_error(503, 'Directory unavailable.')
+        targets = [entry for entry in entries if entry.obj_name in selected]
+        if {entry.obj_name for entry in targets} != selected:
+            return None, api_error(404, 'File or directory not found.')
+        if any(not isinstance(getattr(entry, 'mode', None), int) or
+               not (stat.S_ISREG(entry.mode) or stat.S_ISDIR(entry.mode)) for entry in targets):
+            return None, api_error(503, 'Directory entry type unavailable.')
+        locked = get_locked_files_by_dir(request, repo_id, parent, entries=targets)
+        folders = get_sub_folder_permission_by_dir(request, repo_id, parent, entries=targets)
+    except SearpcError:
+        return None, api_error(503, 'Directory preflight unavailable.')
 
-        folder_permission_dict = {
-            'folder_name_1': 'r';
-            'folder_name_2': 'rw';
-            ...
-        }
-    """
-    username = request.user.username
-    dir_id = seafile_api.get_dir_id_by_path(repo_id, parent_dir)
-    dirents = seafile_api.list_dir_with_perm(repo_id,
-            parent_dir, dir_id, username, -1, -1)
+    for name, perm in folders.items():
+        if legacy:
+            allowed = perm == 'rw'
+        elif delete:
+            allowed = perm in ('rw', 'cloud-edit')
+        else:
+            allowed = parse_repo_perm(perm).can_edit_on_web
+        if not allowed:
+            msg = _("Can't delete folder %s, please check its permission.") if delete else _(
+                "Can't move folder %s, please check its permission.")
+            return None, api_error(403, msg % name)
 
-    folder_permission_dict = {}
-    for dirent in dirents:
-        if stat.S_ISDIR(dirent.mode):
-            folder_permission_dict[dirent.obj_name] = dirent.permission
+    blocked = {name for name, owner in locked.items() if owner != request.user.username}
+    if blocked and (not legacy or selected == blocked):
+        name = next(n for n in names if n in blocked)
+        return None, api_error(423 if delete else 403, _('File %s is locked.') % name)
+    return [name for name in names if name not in blocked], None
 
-    return folder_permission_dict
 
 def get_shared_groups_by_repo(repo_id, org_id=None):
     if not org_id or org_id < 0:
